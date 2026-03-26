@@ -1,7 +1,7 @@
 # Product Requirements Document: WitHub
 
-**Version:** 1.0
-**Date:** 2026-03-25
+**Version:** 1.1
+**Date:** 2026-03-26
 **Status:** Draft
 
 ---
@@ -51,15 +51,15 @@ The name is a pun on GitHub. Players join via a single URL, enter a room code, p
 | Layer | Technology |
 |---|---|
 | Frontend (UI, routing, client state) | SvelteKit with TypeScript |
-| Backend (API routes, game logic) | SvelteKit server routes (`+server.ts`) |
-| Compiled & hosted as | Azure Functions (via `@sveltejs/adapter-azure-static-web-apps`) |
-| Hosting platform | Azure Static Web Apps |
-| Real-time communication | Azure SignalR Service |
-| State persistence | Azure Cosmos DB |
+| Backend (API routes, game logic) | SvelteKit server routes (`+server.ts`) + custom Node.js server entry point |
+| Adapter | `@sveltejs/adapter-node` |
+| Real-time communication | Socket.io (server and client) |
+| Game state | In-memory on the Node.js server process |
+| Hosting platform | Azure Container Apps |
 | Unit testing | Vitest |
 | End-to-end testing | Playwright |
 
-SvelteKit covers both the frontend and the backend. Server-side game logic is written as SvelteKit API routes (`+server.ts` files); the `@sveltejs/adapter-azure-static-web-apps` adapter compiles these into Azure Functions automatically at build time — no Azure Functions code is authored directly. All game state is stored in Cosmos DB; the compiled functions are stateless. Real-time updates (timers, phase transitions, score updates) are pushed to all connected clients via Azure SignalR Service.
+SvelteKit covers both the frontend and the backend. Server-side game logic is written as SvelteKit API routes (`+server.ts` files) and compiled to a standard Node.js server via `@sveltejs/adapter-node`. A thin custom server entry point (`server.js`) creates an HTTP server, passes all HTTP requests to SvelteKit's compiled handler, and attaches a Socket.io server instance to the same port. All game state is held in memory on the Node.js process as a `Map` keyed by room code — no external database is required. Real-time updates (phase transitions, avatar lighting, score updates) are pushed to all connected clients via Socket.io room broadcasts. The application is packaged as a Docker container and deployed to Azure Container Apps.
 
 ---
 
@@ -132,7 +132,8 @@ SvelteKit covers both the frontend and the backend. Server-side game logic is wr
 | Auto-abort | System | All players simultaneously disconnected |
 
 - **Play Again** returns all players to the lobby with the same room code and the same set of players. The previous game's configuration (rounds, prompts per round) is pre-populated. Avatars are retained but any player may swap to a different available avatar before the next game starts. Scores do not persist.
-- **Abort** requires a confirmation step to prevent accidental triggering, then immediately terminates the current game and returns all players to the lobby
+- **Abort** requires a confirmation step to prevent accidental triggering, then immediately terminates the current game, removes the room from in-memory state, and returns all players to the lobby
+- **Auto-abort** removes the room from in-memory state immediately; no cleanup of external resources is required
 
 ---
 
@@ -345,21 +346,26 @@ Shown after the final scores are settled (post final round, or post sudden death
 
 ### 8.1 Mid-Game Disconnection
 
+Socket.io automatically detects when a client's connection drops. The server updates the player's connected status in the in-memory room state and proceeds accordingly:
+
 | Phase | Behaviour when player disconnects |
 |---|---|
-| Submit Phase | Fallback commit fallback is used for that player's prompt |
+| Submit Phase | Fallback commit is used for that player's prompt |
 | Vote Phase | That player's vote is excluded from scoring |
 
 ### 8.2 Rejoin
 
-- A disconnected player may rejoin at any time using the **same room code** and **same name**
-- On rejoin, the player picks up from the current game state
+- A disconnected player may rejoin at any time **within the same server session** using the **same room code** and **same name**
+- On rejoin, Socket.io re-subscribes the client to the room channel; the server immediately emits the current game state to the reconnecting socket
 - The automated fallback (fallback commit or excluded vote) will already have been applied; the player resumes participation from the next applicable moment
+- The rejoining client receives `phaseEndTime` in the emitted state and immediately calculates the correct remaining time — no special reconnection logic is required on the client
+
+**Note on container restarts:** because state is held in memory, a container restart clears all active rooms. Players cannot rejoin a game after a restart. This is an accepted trade-off; sessions are short-lived and restart events during an active game are rare in a properly configured container environment.
 
 ### 8.3 Full Disconnection
 
-- If **all players disconnect simultaneously**, the game is automatically aborted
-- The room is cleaned up; no state is preserved
+- If **all players disconnect simultaneously**, the server detects zero connected sockets in the room, cancels any pending `setTimeout` for phase advancement, and removes the room from in-memory state
+- No external cleanup is required
 
 ---
 
@@ -472,12 +478,12 @@ The following table maps standard game actions to their WitHub UI equivalents. A
 
 | Requirement | Detail |
 |---|---|
-| Hosting | Azure Static Web Apps (frontend, Functions, SignalR, Cosmos DB) |
+| Hosting | Azure Container Apps (single container instance) |
 | Authentication | None — no user accounts or login |
-| Data persistence | Single game session only; no cross-session storage |
-| Cosmos DB TTL | Game documents expire automatically after **4 hours** |
-| State management | All game state held in Cosmos DB; Azure Functions are stateless |
-| Real-time updates | All clients receive phase transitions, timer events, and score updates via Azure SignalR |
+| Data persistence | Single game session only; no cross-session storage; no external database |
+| State management | All game state held in memory on the Node.js server process; cleared on container restart |
+| Real-time updates | All clients receive phase transitions, avatar events, and score updates via Socket.io room broadcasts |
+| Scaling | Single container instance; no multi-instance scaling required for target player count (3–10) |
 | Offline support | Not required |
 | Internet connectivity | Required for all players |
 | Browser targets | Modern evergreen browsers (Chrome, Edge, Firefox, Safari); no IE support |
@@ -487,9 +493,22 @@ The following table maps standard game actions to their WitHub UI equivalents. A
 
 ## 14. Architecture Decisions
 
-### 14.1 Game Loop — Finite State Machine
+### 14.1 Server Entry Point — SvelteKit + Socket.io
 
-The game loop is implemented as a **finite state machine (FSM)**. The current state and all associated data are persisted in Cosmos DB, making the game fully resumable after any disconnection.
+SvelteKit's `adapter-node` build output exposes a standard `handler` function compatible with Node's `http.IncomingMessage` / `http.ServerResponse` interface. The custom server entry point (`server.js`) wires this together with Socket.io on a single port:
+
+```
+HTTP request
+  └─► Node.js http.Server
+        ├─► Socket.io (WebSocket upgrade requests)
+        └─► SvelteKit handler (all other HTTP — page routes, +server.ts API routes)
+```
+
+All Socket.io event handlers and game logic live in `server.js` (or modules imported by it). SvelteKit `+server.ts` routes handle HTTP actions (room creation, answer submission, vote submission). Socket.io handles all real-time push from server to clients.
+
+### 14.2 Game Loop — Finite State Machine
+
+The game loop is implemented as a **finite state machine (FSM)**. Each room's state is a plain JavaScript object held in a server-side `Map<roomCode, RoomState>`. Because the server process is persistent, no external store is needed.
 
 State transitions:
 
@@ -519,20 +538,20 @@ At any point the game may also transition to `ABORTED`.
 
 The server is the **sole authority on game progression**. Clients are displays and input devices — they submit data (answers, votes) during a phase but never drive state transitions. The game marches on regardless of client connectivity.
 
-### 14.2 Timers — Server-Authoritative, Client-Rendered
+### 14.3 Timers — Server-Authoritative, Client-Rendered
 
-Timers are **server-authoritative** but **client-rendered**, avoiding the need to push per-second ticks over SignalR.
+Timers are **server-authoritative** but **client-rendered**, avoiding the need to push per-second ticks via Socket.io.
 
 **How it works:**
 
-1. When any phase begins — including interstitials — the server records an absolute `phaseEndTime` timestamp in the Cosmos DB game document and broadcasts the full phase state (including `phaseEndTime`) to all connected clients via SignalR
+1. When any phase begins — including interstitials — the server sets `phaseEndTime` to an absolute UTC timestamp on the room's in-memory state, schedules a `setTimeout` to fire at that moment, and broadcasts the full phase state (including `phaseEndTime`) to all connected clients in the Socket.io room
 2. Each client calculates its own local countdown as `phaseEndTime - now` and renders the timer independently
-3. When `phaseEndTime` is reached, the **server advances the state** (via an Azure Functions Timer Trigger) — no client call is required or expected
-4. The server broadcasts the new state to all connected clients via SignalR
+3. When the `setTimeout` fires, the **server advances the FSM state** — no client call is required or expected
+4. The server broadcasts the new phase state to all connected clients in the Socket.io room
 
-**On reconnect:** the rejoining client receives the current game state (including `phaseEndTime`) from the server and immediately calculates the correct remaining time. No special reconnection logic is required on the client.
+**On reconnect:** Socket.io re-subscribes the client to the room; the server emits the current state (including `phaseEndTime`) directly to the reconnecting socket. The client calculates the correct remaining time immediately.
 
-**If all clients are disconnected:** the server continues advancing through states on schedule. If no clients reconnect before `GAME_OVER`, the game completes and the document expires via the Cosmos DB 4-hour TTL. If all players disconnect simultaneously during an active game, the server detects no connected clients and transitions to `ABORTED`, cleaning up the game document.
+**If all clients are disconnected:** the `setTimeout` continues to run in the Node.js event loop. When it fires and no connected sockets are in the room, the server cancels further advancement, transitions to `ABORTED`, and removes the room from the `Map`. If clients reconnect before the timeout fires, they receive the current state on connection and the game proceeds normally.
 
 ---
 
