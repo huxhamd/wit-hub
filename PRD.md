@@ -280,7 +280,7 @@ The final round is announced dramatically before it begins (e.g. a full-screen t
 - Each player sees the same cards in the shared view and a **scrollable selectable list** in the personal view, with their own answer greyed out and unselectable
 - Each player casts **one vote** for their favourite answer
 - As each vote is submitted, the voting player's **avatar appears on the corresponding card** in real-time, building tension as votes accumulate
-- Voting closes when the **30-second timer expires** or all eligible votes are in, whichever comes first
+- Voting closes when the **20-second timer expires** or all eligible votes are in, whichever comes first
 - On close, **author names and avatars are revealed** on each card alongside vote counts and points awarded
 
 **Final round scoring:**
