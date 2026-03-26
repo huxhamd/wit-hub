@@ -225,7 +225,7 @@ After all prompts in a round are submitted, each prompt is presented one at a ti
 
 | Player status | Behaviour |
 |---|---|
-| Did not answer this prompt | Sees voting buttons; must vote within 30 seconds |
+| Did not answer this prompt | Sees voting buttons; must vote within 10 seconds |
 | Answered this prompt | Cannot vote; sees a waiting screen |
 
 - Voting timer: **10 seconds** per prompt
